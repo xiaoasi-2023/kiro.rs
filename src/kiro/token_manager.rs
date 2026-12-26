@@ -523,6 +523,38 @@ fn available_models_kiro_version(config: &Config) -> String {
     crate::kiro::kiro_version::effective(&config.kiro_version)
 }
 
+/// ListAvailableModels / ListAvailableProfiles 使用 Kiro 控制面接口。
+///
+/// 这些接口与旧版 `q.{region}.amazonaws.com` REST 兼容接口不是同一套协议。
+/// 控制面要求 POST 根路径、KiroControlPlaneBearerService target 和 AWS JSON body。
+fn control_plane_host(region: &str) -> String {
+    format!("management.{region}.kiro.dev")
+}
+
+fn control_plane_user_agent(config: &Config) -> String {
+    format!(
+        "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/kirocontrolplanebearer#1.0.0 m/N,E",
+        config.system_version, config.node_version
+    )
+}
+
+fn control_plane_profile_arn(credentials: &KiroCredentials) -> Option<String> {
+    if credentials.is_api_key_credential() {
+        return None;
+    }
+
+    let enterprise_provider = credentials
+        .provider
+        .as_deref()
+        .is_some_and(|provider| provider.eq_ignore_ascii_case("enterprise"));
+    if credentials.is_external_idp_credential() || enterprise_provider {
+        return credentials.effective_profile_arn().map(str::to_string);
+    }
+
+    // Builder ID / Social 凭据按官方客户端行为携带各自的默认 profileArn。
+    credentials.streaming_profile_arn()
+}
+
 fn profile_arn_query(profile_arn: Option<&str>) -> String {
     match profile_arn {
         Some(arn) => format!("&profileArn={}", urlencoding::encode(arn)),
@@ -754,53 +786,51 @@ async fn get_usage_limits_with_version(
     ))
 }
 
-/// 获取该凭据当前可用的模型列表
+/// 获取该凭据当前可用的模型列表。
 ///
-/// 上游接口：`GET https://q.{api_region}.amazonaws.com/ListAvailableModels?origin=AI_EDITOR`
+/// 上游控制面接口使用 `POST https://management.{region}.kiro.dev/`、
+/// `KiroControlPlaneBearerService.ListAvailableModels` 和 AWS JSON body。
 /// 以该凭据的上游返回值为准，不根据订阅名称推断模型权限。
-/// 请求头与构造方式与 [`get_usage_limits`] 完全一致。
 pub(crate) async fn get_available_models(
     credentials: &KiroCredentials,
     config: &Config,
-    api_domain: ApiDomain,
+    _api_domain: ApiDomain,
     token: &str,
     proxy: Option<&ProxyConfig>,
 ) -> anyhow::Result<ListAvailableModelsResponse> {
     tracing::debug!("正在获取可用模型列表...");
 
     // ListAvailableModels 仅在 us-east-1 / eu-central-1 提供服务，
-    // 依据凭据 SSO 区域选择主端点，403 时回退到另一个端点。
-    // 上游已淘汰 0.9.2 等老版 Kiro IDE UA（403 FEATURE_NOT_SUPPORTED），此处使用实时版本。
+    // 依据凭据 SSO 区域选择主端点，403 或服务端错误时回退到另一个端点。
     let sso_region = credentials.effective_auth_region(config);
     let candidates = rest_api_region_candidates(sso_region);
-    let machine_id = machine_id::generate_from_credentials(credentials, config);
+    let user_agent = control_plane_user_agent(config);
     let kiro_version = available_models_kiro_version(config);
-    let os_name = &config.system_version;
-    let node_version = &config.node_version;
-
-    // 构建 User-Agent headers（与 get_usage_limits 保持一致）
-    let user_agent = format!(
-        "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
-        os_name, node_version, kiro_version, machine_id
-    );
-    let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
+    let profile_arn = control_plane_profile_arn(credentials);
 
     let client = build_client(proxy, 60, config.tls_backend)?;
 
-    let attempts = usage_api_attempts(credentials, &candidates);
-
     let mut last_error: Option<String> = None;
-    for (idx, (region, profile_arn)) in attempts.iter().enumerate() {
-        let host = api_domain.management_host(region);
-        let url = available_models_url(&host, *profile_arn);
+    for (idx, region) in candidates.iter().enumerate() {
+        let host = control_plane_host(region);
+        let url = format!("https://{host}/");
+        let mut body = serde_json::json!({ "origin": "AI_EDITOR" });
+        if let Some(profile_arn) = profile_arn.as_deref() {
+            body["profileArn"] = serde_json::Value::String(profile_arn.to_string());
+        }
 
         let mut request = client
-            .get(&url)
-            .header("x-amz-user-agent", &amz_user_agent)
+            .post(&url)
+            .header("content-type", "application/x-amz-json-1.0")
+            .header(
+                "x-amz-target",
+                "KiroControlPlaneBearerService.ListAvailableModels",
+            )
+            .header("x-amz-user-agent", "aws-sdk-js/1.0.0")
             .header("user-agent", &user_agent)
             .header("host", &host)
             .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=1")
+            .header("amz-sdk-request", "attempt=1; max=3")
             .header("Authorization", format!("Bearer {}", token))
             .header("Connection", "close");
 
@@ -808,7 +838,7 @@ pub(crate) async fn get_available_models(
             request = request.header("tokentype", token_type);
         }
 
-        let response = request.send().await?;
+        let response = request.json(&body).send().await?;
 
         let status = response.status();
         let rate_limit_error = (status.as_u16() == 429)
@@ -832,20 +862,14 @@ pub(crate) async fn get_available_models(
             );
         }
 
-        // 带 ARN 遇到租户兼容性错误时回退：带 profileArn → 不带 → 备用区域端点。
-        // 无 ARN 请求的 403 仍需保留原有的跨区域回退行为。
-        let should_try_next = status.as_u16() == 403
-            || should_retry_usage_api_without_profile_arn(
-                status.as_u16(),
-                &body_text,
-                *profile_arn,
-            );
-        if should_try_next && idx + 1 < attempts.len() {
+        // 控制面接口在两个管理区域间回退。请求参数已经按控制面协议构造，
+        // 不再把旧 REST 接口的“带 ARN / 不带 ARN”尝试混入同一条链路。
+        let should_try_next = status.as_u16() == 403 || status.as_u16() >= 500;
+        if should_try_next && idx + 1 < candidates.len() {
             tracing::debug!(
-                "ListAvailableModels 在 {} 返回 {}（profileArn={}），尝试下一候选",
+                "ListAvailableModels 在 {} 返回 {}，尝试备用控制面端点",
                 region,
-                status,
-                profile_arn.is_some()
+                status
             );
             last_error = Some(format!("{} {}", status, body_text));
             continue;
@@ -883,7 +907,7 @@ pub(crate) async fn get_available_models(
 pub(crate) async fn list_available_profiles(
     credentials: &KiroCredentials,
     config: &Config,
-    api_domain: ApiDomain,
+    _api_domain: ApiDomain,
     token: &str,
     proxy: Option<&ProxyConfig>,
 ) -> anyhow::Result<ListAvailableProfilesResponse> {
@@ -891,23 +915,14 @@ pub(crate) async fn list_available_profiles(
 
     let sso_region = credentials.effective_auth_region(config);
     let candidates = rest_api_region_candidates(sso_region);
-    let machine_id = machine_id::generate_from_credentials(credentials, config);
-    let kiro_version = USAGE_API_KIRO_VERSION;
-    let os_name = &config.system_version;
-    let node_version = &config.node_version;
-
-    let user_agent = format!(
-        "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
-        os_name, node_version, kiro_version, machine_id
-    );
-    let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
+    let user_agent = control_plane_user_agent(config);
 
     let client = build_client(proxy, 60, config.tls_backend)?;
 
     let mut last_error: Option<String> = None;
     let mut empty_seen = false;
     for region in candidates.iter() {
-        let host = api_domain.management_host(region);
+        let host = control_plane_host(region);
         let url = format!("https://{}/", host);
 
         let mut request = client
@@ -915,16 +930,16 @@ pub(crate) async fn list_available_profiles(
             .header("content-type", "application/x-amz-json-1.0")
             .header(
                 "x-amz-target",
-                "AmazonCodeWhispererService.ListAvailableProfiles",
+                "KiroControlPlaneBearerService.ListAvailableProfiles",
             )
-            .header("x-amz-user-agent", &amz_user_agent)
+            .header("x-amz-user-agent", "aws-sdk-js/1.0.0")
             .header("user-agent", &user_agent)
             .header("host", &host)
             .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=1")
+            .header("amz-sdk-request", "attempt=1; max=3")
             .header("Authorization", format!("Bearer {}", token))
             .header("Connection", "close")
-            .body(r#"{"maxResults":10}"#);
+            .json(&serde_json::json!({}));
 
         if let Some(token_type) = credentials.token_type_header() {
             request = request.header("tokentype", token_type);
