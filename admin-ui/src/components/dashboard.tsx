@@ -146,6 +146,7 @@ import {
 import {
   getCredentials,
   getCredentialBalance,
+  deleteCredential as deleteCredentialRequest,
   forceRefreshToken,
   disableQuotaExceeded,
   enableOverageForAllCapable,
@@ -1209,6 +1210,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   }, []);
 
   const handleBatchVerify = async () => {
+    if (verifyDeleting) return;
     if (selectedIds.size === 0) {
       toast.error("请先选择要验活的凭据");
       return;
@@ -1303,35 +1305,38 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   };
 
   // 一键删除批量验活窗口里全部失败凭据（并发删除）
-  const handleDeleteFailedVerify = () => {
+  const handleDeleteFailedVerify = async () => {
+    if (verifyDeleting) return;
     const failedIds = Array.from(verifyResults.values())
       .filter((r) => r.status === "failed")
       .map((r) => r.id);
     if (failedIds.length === 0) return;
     setVerifyDeleting(true);
-    let remaining = failedIds.length;
-    let ok = 0;
-    failedIds.forEach((id) => {
-      deleteCredential(id, {
-        onSuccess: () => {
-          ok++;
-          setVerifyResults((prev) => {
-            const n = new Map(prev);
-            n.delete(id);
-            return n;
-          });
-        },
-        onError: (err) =>
-          toast.error(`删除 #${id} 失败: ` + extractErrorMessage(err)),
-        onSettled: () => {
-          remaining--;
-          if (remaining === 0) {
-            setVerifyDeleting(false);
-            toast.success(`已删除 ${ok}/${failedIds.length} 个失败凭据`);
-          }
-        },
+    try {
+      const outcomes = await Promise.allSettled(failedIds.map(deleteCredentialRequest));
+      const deletedIds = new Set<number>();
+      outcomes.forEach((outcome, index) => {
+        if (outcome.status === "fulfilled") deletedIds.add(failedIds[index]);
       });
-    });
+      if (deletedIds.size > 0) {
+        setVerifyResults((previous) => {
+          const next = new Map(previous);
+          deletedIds.forEach((id) => next.delete(id));
+          return next;
+        });
+        setSelectedIds((previous) => {
+          const next = new Set(previous);
+          deletedIds.forEach((id) => next.delete(id));
+          return next;
+        });
+        void queryClient.invalidateQueries({ queryKey: ["credentials"] });
+      }
+      const failedCount = failedIds.length - deletedIds.size;
+      if (failedCount === 0) toast.success(`已删除 ${deletedIds.size} 个失败凭据`);
+      else toast.warning(`删除凭据：成功 ${deletedIds.size} 个，失败 ${failedCount} 个`);
+    } finally {
+      setVerifyDeleting(false);
+    }
   };
 
   // 一键超额：把所有已超额（未禁用）凭据标记为 QuotaExceeded 并禁用
